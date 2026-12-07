@@ -42,7 +42,9 @@
 #ifdef _WIN32
 #include "seasocks/win32/winsock_includes.h"
 #define ioctl ioctlsocket
+#ifndef _INC_TYPES
 using pid_t = DWORD;
+#endif
 #include <afunix.h> // windows has unix sockets -- who'da guessed?
 #endif
 
@@ -75,6 +77,7 @@ public:
 
     void addPageHandler(std::shared_ptr<PageHandler> handler);
 
+    // The endpoint is the URI path to serve, e.g. "/chat". A missing leading '/' is added, with a warning.
     void addWebSocketHandler(const char* endpoint, std::shared_ptr<WebSocket::Handler> handler,
                              bool allowCrossOriginRequests = false);
 
@@ -228,6 +231,7 @@ private:
     std::string _staticPath;
     std::atomic<bool> _terminate;
     std::atomic<bool> _expectedTerminate;
+    bool _listenPaused; // set when ::accept() fails with EMFILE/ENFILE, unset when a connection closes and we have fds to accept again.
 };
 
 } // namespace seasocks

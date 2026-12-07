@@ -150,3 +150,37 @@ TEST_CASE("getWorkingDir", "[ToStringTests]") {
     const std::string result = getWorkingDir();
     CHECK(!result.empty());
 }
+
+TEST_CASE("hasParentDirectorySegment detects .. path segments", "[StringUtilTests]") {
+    CHECK(hasParentDirectorySegment(".."));
+    CHECK(hasParentDirectorySegment("/.."));
+    CHECK(hasParentDirectorySegment("../"));
+    CHECK(hasParentDirectorySegment("/../etc/passwd"));
+    CHECK(hasParentDirectorySegment("/a/b/../../c"));
+    CHECK(hasParentDirectorySegment("/a/.."));
+    CHECK(hasParentDirectorySegment("/a\\..\\b"));
+}
+
+TEST_CASE("hasParentDirectorySegment ignores other uses of dots", "[StringUtilTests]") {
+    CHECK_FALSE(hasParentDirectorySegment(""));
+    CHECK_FALSE(hasParentDirectorySegment("/"));
+    CHECK_FALSE(hasParentDirectorySegment("/index.html"));
+    CHECK_FALSE(hasParentDirectorySegment("/a..b"));
+    CHECK_FALSE(hasParentDirectorySegment("/..a"));
+    CHECK_FALSE(hasParentDirectorySegment("/a.."));
+    CHECK_FALSE(hasParentDirectorySegment("/..."));
+    CHECK_FALSE(hasParentDirectorySegment("/./a"));
+    CHECK_FALSE(hasParentDirectorySegment("/%2e%2e/a"));
+}
+
+TEST_CASE("escapeHtml escapes HTML special characters", "[StringUtilTests]") {
+    CHECK(escapeHtml("<script>alert(1)</script>") == "&lt;script&gt;alert(1)&lt;/script&gt;");
+    CHECK(escapeHtml("a & b") == "a &amp; b");
+    CHECK(escapeHtml("\"quoted\" and 'single'") == "&quot;quoted&quot; and &#39;single&#39;");
+    CHECK(escapeHtml("&lt;") == "&amp;lt;");
+}
+
+TEST_CASE("escapeHtml leaves safe text alone", "[StringUtilTests]") {
+    CHECK(escapeHtml("") == "");
+    CHECK(escapeHtml("/plain/path.html") == "/plain/path.html");
+}

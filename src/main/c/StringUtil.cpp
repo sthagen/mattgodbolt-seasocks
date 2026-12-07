@@ -26,7 +26,6 @@
 #include "seasocks/StringUtil.h"
 #include "seasocks/StrCompare.h"
 
-#include <cctype>
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
@@ -95,10 +94,10 @@ std::string formatAddress(const sockaddr_in& address) {
     std::snprintf(ipBuffer,
                   bufferSize,
                   "%d.%d.%d.%d:%d",
-                  (address.sin_addr.s_addr >> 0) & 0xff,
-                  (address.sin_addr.s_addr >> 8) & 0xff,
-                  (address.sin_addr.s_addr >> 16) & 0xff,
-                  (address.sin_addr.s_addr >> 24) & 0xff,
+                  static_cast<int>((address.sin_addr.s_addr >> 0) & 0xff),
+                  static_cast<int>((address.sin_addr.s_addr >> 8) & 0xff),
+                  static_cast<int>((address.sin_addr.s_addr >> 16) & 0xff),
+                  static_cast<int>((address.sin_addr.s_addr >> 24) & 0xff),
                   htons(address.sin_port));
     return ipBuffer;
 }
@@ -119,6 +118,21 @@ std::vector<std::string> split(const std::string& input, char splitChar) {
     return result;
 }
 
+bool hasParentDirectorySegment(const std::string& path) {
+    size_t segmentStart = 0;
+    while (segmentStart <= path.size()) {
+        auto segmentEnd = path.find_first_of("/\\", segmentStart);
+        if (segmentEnd == std::string::npos) {
+            segmentEnd = path.size();
+        }
+        if (path.compare(segmentStart, segmentEnd - segmentStart, "..") == 0) {
+            return true;
+        }
+        segmentStart = segmentEnd + 1;
+    }
+    return false;
+}
+
 void replace(std::string& string, const std::string& find, const std::string& replace) {
     if (find.empty()) {
         return;
@@ -131,6 +145,34 @@ void replace(std::string& string, const std::string& find, const std::string& re
         string = string.substr(0, pos) + replace + string.substr(pos + findLen);
         pos += replaceLen;
     }
+}
+
+std::string escapeHtml(const std::string& text) {
+    std::string result;
+    result.reserve(text.size());
+    for (auto c : text) {
+        switch (c) {
+            case '&':
+                result += "&amp;";
+                break;
+            case '<':
+                result += "&lt;";
+                break;
+            case '>':
+                result += "&gt;";
+                break;
+            case '"':
+                result += "&quot;";
+                break;
+            case '\'':
+                result += "&#39;";
+                break;
+            default:
+                result += c;
+                break;
+        }
+    }
+    return result;
 }
 
 bool caseInsensitiveSame(const std::string& lhs, const std::string& rhs) {

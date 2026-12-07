@@ -59,13 +59,24 @@
 #endif
 #endif
 
+// MSVC's <sys/stat.h> only provides the underscore-prefixed names (S_ISREG is absent).
+#ifndef S_ISREG
+#ifndef S_IFMT
+#define S_IFMT _S_IFMT
+#endif
+#ifndef S_IFREG
+#define S_IFREG _S_IFREG
+#endif
+#define S_ISREG(m) (((m) & S_IFMT) == S_IFREG)
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <fcntl.h>
 #include <fstream>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -136,7 +147,7 @@ const std::unordered_map<std::string, std::string> contentTypes = {
     {"mp3", "audio/mpeg"},
     {"wav", "audio/x-wav"},
     {"ttf", "font/ttf"},
-};
+    {"wasm", "application/wasm"}};
 
 std::string getExt(const std::string& path) {
     auto lastDot = path.find_last_of('.');
@@ -286,7 +297,7 @@ void Connection::closeInternal() {
     // It only actually only calls shutdown on the socket,
     // leaving the close of the FD and the cleanup until the destructor runs.
     _server.checkThread();
-    if (_fd != -1 && !_shutdown && ::shutdown(_fd, SHUT_RDWR) == -1) {
+    if (_fd != InvalidSocket && !_shutdown && ::shutdown(_fd, SHUT_RDWR) == -1) {
         LS_WARNING(_logger, "Unable to shutdown socket : " << getLastError());
     }
     _shutdown = true;
@@ -304,7 +315,7 @@ void Connection::finalise() {
         _webSocketHandler->onDisconnect(this);
         _webSocketHandler.reset();
     }
-    if (_fd != -1) {
+    if (_fd != InvalidSocket) {
         _server.remove(this);
         LS_DEBUG(_logger, "Closing socket");
 #ifndef _WIN32
@@ -317,7 +328,7 @@ void Connection::finalise() {
 }
 
 ssize_t Connection::safeSend(const void* data, size_t size) {
-    if (_fd == -1 || _hadSendError || _shutdown) {
+    if ((_fd == InvalidSocket) || _hadSendError || _shutdown) {
         // Ignore further writes to the socket, it's already closed or has been shutdown
         return -1;
     }
@@ -447,7 +458,7 @@ bool Connection::flush() {
 }
 
 bool Connection::closed() const {
-    return _fd == -1 || _shutdown;
+    return _fd == InvalidSocket || _shutdown;
 }
 
 void Connection::handleNewData() {
@@ -760,7 +771,7 @@ void Connection::handleHybiWebSocket() {
                 break;
             case HybiPacketDecoder::MessageState::Ping:
                 sendHybi(static_cast<uint8_t>(HybiPacketDecoder::Opcode::Pong),
-                         &decodedMessage[0], decodedMessage.size());
+                         decodedMessage.data(), decodedMessage.size());
                 break;
             case HybiPacketDecoder::MessageState::Pong:
                 // Pongs can be sent unsolicited (MSIE and Edge do this)
@@ -794,7 +805,7 @@ void Connection::handleWebSocketTextMessage(const char* message) {
 void Connection::handleWebSocketBinaryMessage(const std::vector<uint8_t>& message) {
     LS_DEBUG(_logger, "Got binary web socket message (size: " << message.size() << ")");
     if (_webSocketHandler) {
-        _webSocketHandler->onData(this, &message[0], message.size());
+        _webSocketHandler->onData(this, message.data(), message.size());
     }
 }
 
@@ -804,24 +815,29 @@ bool Connection::sendError(ResponseCode errorCode, const std::string& body) {
     auto message = ::name(errorCode);
     bufferResponseAndCommonHeaders(errorCode);
     auto errorContent = findEmbeddedContent("/_error.html");
+    // The body often echoes request data (e.g. the URI), so must never be inserted as raw HTML.
+    const auto escapedBody = escapeHtml(body);
     std::string document;
     if (errorContent) {
         document.assign(errorContent->data, errorContent->data + errorContent->length);
         replace(document, "%%ERRORCODE%%", toString(errorNumber));
         replace(document, "%%MESSAGE%%", message);
-        replace(document, "%%BODY%%", body);
+        replace(document, "%%BODY%%", escapedBody);
     } else {
         std::stringstream documentStr;
         documentStr << "<html><head><title>" << errorNumber << " - " << message << "</title></head>"
                     << "<body><h1>" << errorNumber << " - " << message << "</h1>"
-                    << "<div>" << body << "</div><hr/><div><i>Powered by "
-                                          "<a href=\"https://github.com/mattgodbolt/seasocks\">Seasocks</a></i></div></body></html>";
+                    << "<div>" << escapedBody << "</div><hr/><div><i>Powered by "
+                                                 "<a href=\"https://github.com/mattgodbolt/seasocks\">Seasocks</a></i></div></body></html>";
         document = documentStr.str();
     }
+    bufferLine("Content-Type: text/html; charset=utf-8");
     bufferLine("Content-Length: " + toString(document.length()));
     bufferLine("Connection: close");
     bufferLine("");
-    bufferLine(document);
+    if (!_headRequest) {
+        write(document.data(), document.length(), false);
+    }
     if (!flush()) {
         return false;
     }
@@ -863,6 +879,7 @@ bool Connection::processHeaders(uint8_t* first, uint8_t* last) {
 
     LS_ACCESS(_logger, "Request: " << requestLine);
 
+    _headRequest = false;
     const char* verbText = shift(requestLine);
     if (!verbText) {
         return sendBadRequest("Malformed request line");
@@ -871,9 +888,15 @@ bool Connection::processHeaders(uint8_t* first, uint8_t* last) {
     if (verb == Request::Verb::Invalid) {
         return sendBadRequest("Malformed request line");
     }
+    _headRequest = verb == Request::Verb::Head;
     const char* requestUri = shift(requestLine);
     if (requestUri == nullptr) {
         return sendBadRequest("Malformed request line");
+    }
+
+    const std::string requestUriString(requestUri);
+    if (hasParentDirectorySegment(requestUriString.substr(0, requestUriString.find('?')))) {
+        return sendBadRequest("Malformed uri");
     }
 
     const char* httpVersion = shift(requestLine);
@@ -973,6 +996,9 @@ bool Connection::handlePageRequest() {
         }
         auto hybiKey = _request->getHeader("Sec-WebSocket-Key");
         return handleHybiHandshake(webSocketVersion, hybiKey);
+    }
+    if (!response && _request->verb() == Request::Verb::Options) {
+        return sendOptionsResponse();
     }
     return sendResponse(response);
 }
@@ -1165,34 +1191,53 @@ void Connection::parsePerMessageDeflateHeader(const std::string& header) {
     }
 }
 
-#ifdef _MSC_VER
-#pragma warning(disable : 4702) // unreachable code
-#endif
+namespace {
+
+bool parseOffset(const std::string& text, long long& value) {
+    // Parsed as unsigned so that from_chars rejects a leading sign.
+    unsigned long long parsed = 0;
+    const char* end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, parsed);
+    if (result.ec != std::errc() || result.ptr != end || parsed > static_cast<unsigned long long>((std::numeric_limits<long long>::max)())) {
+        return false;
+    }
+    value = static_cast<long long>(parsed);
+    return true;
+}
+
+}
+
 bool Connection::parseRange(const std::string& rangeStr, Range& range) const {
     size_t minusPos = rangeStr.find('-');
     if (minusPos == std::string::npos) {
         LS_WARNING(_logger, "Bad range: '" << rangeStr << "'");
         return false;
     }
+    long long first = 0;
+    long long last = 0;
     if (minusPos == 0) {
         // A range like "-500" means 500 bytes from end of file to end.
-        range.start = std::stoi(rangeStr);
-        range.end = (std::numeric_limits<long>::max)();
-        return true;
-    } else {
-        range.start = std::stoi(rangeStr.substr(0, minusPos));
-        if (minusPos == rangeStr.size() - 1) {
-            range.end = (std::numeric_limits<long>::max)();
-        } else {
-            range.end = std::stoi(rangeStr.substr(minusPos + 1));
+        if (!parseOffset(rangeStr.substr(1), first) || first == 0) {
+            return false;
         }
+        range.start = -first;
+        range.end = (std::numeric_limits<long long>::max)();
         return true;
     }
-    return false;
+    if (!parseOffset(rangeStr.substr(0, minusPos), first)) {
+        return false;
+    }
+    range.start = first;
+    if (minusPos == rangeStr.size() - 1) {
+        range.end = (std::numeric_limits<long long>::max)();
+        return true;
+    }
+    if (!parseOffset(rangeStr.substr(minusPos + 1), last) || last < first) {
+        return false;
+    }
+    range.end = last;
+    return true;
 }
-#ifdef _MSC_VER
-#pragma warning(default : 4702) // unreachable code
-#endif
 
 bool Connection::parseRanges(const std::string& range, std::list<Range>& ranges) const {
     static const std::string expectedPrefix = "bytes=";
@@ -1203,7 +1248,7 @@ bool Connection::parseRanges(const std::string& range, std::list<Range>& ranges)
     auto rangesText = split(range.substr(expectedPrefix.length()), ',');
     for (auto& it : rangesText) {
         Range r;
-        if (!parseRange(it, r)) {
+        if (!parseRange(trimWhitespace(it), r)) {
             return false;
         }
         ranges.push_back(r);
@@ -1213,7 +1258,7 @@ bool Connection::parseRanges(const std::string& range, std::list<Range>& ranges)
 
 // Sends HTTP 200 or 206, content-length, and range info as needed. Returns the actual file ranges
 // needing sending.
-std::list<Connection::Range> Connection::processRangesForStaticData(const std::list<Range>& origRanges, long fileSize) {
+std::list<Connection::Range> Connection::processRangesForStaticData(const std::list<Range>& origRanges, long long fileSize) {
     if (origRanges.empty()) {
         // Easy case: a non-range request.
         bufferResponseAndCommonHeaders(ResponseCode::Ok);
@@ -1229,10 +1274,7 @@ std::list<Connection::Range> Connection::processRangesForStaticData(const std::l
     std::list<Range> sendRanges;
     for (auto actualRange : origRanges) {
         if (actualRange.start < 0) {
-            actualRange.start += fileSize;
-        }
-        if (actualRange.start >= fileSize) {
-            actualRange.start = fileSize - 1;
+            actualRange.start = (std::max)(0LL, actualRange.start + fileSize);
         }
         if (actualRange.end >= fileSize) {
             actualRange.end = fileSize - 1;
@@ -1252,7 +1294,15 @@ std::list<Connection::Range> Connection::processRangesForStaticData(const std::l
 #endif
 bool Connection::sendStaticData() {
     // TODO: fold this into the handler way of doing things.
-    std::string path = _server.getStaticPath() + getRequestUri();
+    if (_server.getStaticPath().empty()) {
+        return send404();
+    }
+    // Must be rooted, else "/var/www" + "etc" names the sibling "/var/wwwetc".
+    const auto& uri = getRequestUri();
+    if (uri.empty() || uri[0] != '/') {
+        return sendBadRequest("Malformed uri");
+    }
+    std::string path = _server.getStaticPath() + uri;
     auto rangeHeader = getHeader("Range");
     // Trim any trailing queries.
     size_t queryPos = path.find('?');
@@ -1267,9 +1317,7 @@ bool Connection::sendStaticData() {
 #endif
     RaiiFd input{::open(path.c_str(), O_RDONLY | O_BINARY)};
     if (!input.ok()) {
-        std::string s = seasocks::getLastError();
-        std::cout << s << std::endl;
-        std::cout << std::endl;
+        LS_DEBUG(_logger, "Unable to open static file: " << seasocks::getLastError());
     }
     // This took a while to find! Linux opens all files in binary mode by default,
     // Windows does not. So let's be explicit about this.
@@ -1278,9 +1326,34 @@ bool Connection::sendStaticData() {
     if (!input.ok() || ::fstat(input, &fileStat) == -1) {
         return send404();
     }
+    // open() succeeds on a directory but read() would fail after the headers are sent.
+    if (!S_ISREG(fileStat.st_mode)) {
+        return send404();
+    }
     std::list<Range> ranges;
     if (!rangeHeader.empty() && !parseRanges(rangeHeader, ranges)) {
         return sendBadRequest("Bad range header");
+    }
+    if (ranges.size() > 1) {
+        // Multipart responses aren't supported; ignoring the header and sending the whole file is permitted.
+        ranges.clear();
+    }
+    if (!ranges.empty()) {
+        const long long fileSize = fileStat.st_size;
+        const auto& range = ranges.front();
+        const long long start = range.start < 0 ? (std::max)(0LL, range.start + fileSize) : range.start;
+        if (start >= fileSize) {
+            bufferResponseAndCommonHeaders(ResponseCode::RequestedRangeNotSatisfiable);
+            bufferLine("Content-Range: bytes */" + toString(fileSize));
+            bufferLine("Content-Length: 0");
+            bufferLine("Connection: close");
+            bufferLine("");
+            if (!flush()) {
+                return false;
+            }
+            closeWhenEmpty();
+            return true;
+        }
     }
     ranges = processRangesForStaticData(ranges, fileStat.st_size);
     bufferLine("Content-Type: " + getContentType(path));
@@ -1296,9 +1369,12 @@ bool Connection::sendStaticData() {
     if (!flush()) {
         return false;
     }
+    if (_request->verb() == Request::Verb::Head) {
+        return true;
+    }
 
     for (auto range : ranges) {
-        if (::lseek(input, static_cast<long>(range.start), SEEK_SET) == -1) {
+        if (::lseek(input, static_cast<off_t>(range.start), SEEK_SET) == -1) {
             // We've (probably) already sent data.
             return false;
         }
@@ -1307,7 +1383,7 @@ bool Connection::sendStaticData() {
             char buf[ReadWriteBufferSize];
 
             auto bytesRead = ::read(input, buf,
-                                    static_cast<unsigned int>(std::min(static_cast<long>(sizeof(buf)), bytesLeft)));
+                                    static_cast<unsigned int>(std::min(static_cast<long long>(sizeof(buf)), bytesLeft)));
             if (bytesRead <= 0) {
                 const static std::string unexpectedEof("Unexpected EOF");
                 LS_ERROR(_logger, "Error reading file: " << (bytesRead == 0 ? unexpectedEof : getLastError()));
@@ -1332,7 +1408,25 @@ bool Connection::sendHeader(const std::string& type, size_t size) {
     bufferLine("Content-Type: " + type);
     bufferLine("Content-Length: " + toString(size));
     bufferLine("Connection: keep-alive");
-    return bufferLine("");
+    bufferLine("");
+    return flush();
+}
+
+bool Connection::sendOptionsResponse() {
+    static const char allowedMethods[] = "GET, HEAD, POST, PUT, DELETE, OPTIONS";
+    bufferResponseAndCommonHeaders(ResponseCode::Ok);
+    bufferLine(std::string("Allow: ") + allowedMethods);
+    bufferLine(std::string("Access-Control-Allow-Methods: ") + allowedMethods);
+    auto requestedHeaders = getHeader("Access-Control-Request-Headers");
+    const bool safeToEcho = std::none_of(requestedHeaders.begin(), requestedHeaders.end(),
+                                         [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; });
+    if (!requestedHeaders.empty() && safeToEcho) {
+        bufferLine("Access-Control-Allow-Headers: " + requestedHeaders);
+    }
+    bufferLine("Access-Control-Max-Age: 600");
+    bufferLine("Content-Length: 0");
+    bufferLine("Connection: keep-alive");
+    return write("\r\n", 2, true);
 }
 
 bool Connection::sendData(const std::string& type, const char* start, size_t size) {
@@ -1341,8 +1435,10 @@ bool Connection::sendData(const std::string& type, const char* start, size_t siz
     bufferLine("Content-Length: " + toString(size));
     bufferLine("Connection: keep-alive");
     bufferLine("");
-    bool result = write(start, size, true);
-    return result;
+    if (_headRequest) {
+        return flush();
+    }
+    return write(start, size, true);
 }
 
 void Connection::bufferResponseAndCommonHeaders(ResponseCode code) {
@@ -1357,7 +1453,7 @@ void Connection::bufferResponseAndCommonHeaders(ResponseCode code) {
 }
 
 void Connection::setLinger() {
-    if (_fd == -1) {
+    if (_fd == InvalidSocket) {
         return;
     }
     const int secondsToLinger = 1;

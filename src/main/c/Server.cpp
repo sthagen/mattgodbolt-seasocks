@@ -33,6 +33,7 @@
 #include "seasocks/StringUtil.h"
 #include "seasocks/util/Json.h"
 #include <cassert>
+#include <cerrno>
 #ifdef _WIN32
 #include "seasocks/win32/winsock_includes.h"
 #else
@@ -107,6 +108,41 @@ std::ostream& operator<<(std::ostream& o, const EventBits& b) {
 constexpr int EpollTimeoutMillis = 500; // Twice a second is ample.
 constexpr int DefaultLameConnectionTimeoutSeconds = 10;
 
+// Closing the socket also removes it from the epoll set.
+void closeListenSocket(NativeSocketType& sock) {
+    if (sock == InvalidSocket) {
+        return;
+    }
+#ifdef _WIN32
+    ::closesocket(sock);
+#else
+    close(sock);
+#endif
+    sock = InvalidSocket;
+}
+
+// Closes and resets the given listen socket on destruction unless released, so
+// that every failure path of startListening* cleans up after itself.
+class ListenSocketGuard {
+    NativeSocketType& _sock;
+    bool _armed = true;
+
+public:
+    explicit ListenSocketGuard(NativeSocketType& sock)
+            : _sock(sock) {
+    }
+    ListenSocketGuard(const ListenSocketGuard&) = delete;
+    ListenSocketGuard& operator=(const ListenSocketGuard&) = delete;
+    ~ListenSocketGuard() {
+        if (_armed) {
+            closeListenSocket(_sock);
+        }
+    }
+    void release() {
+        _armed = false;
+    }
+};
+
 }
 
 namespace seasocks {
@@ -148,7 +184,7 @@ Server::Server(std::shared_ptr<Logger> logger)
           _lameConnectionTimeoutSeconds(DefaultLameConnectionTimeoutSeconds),
           _clientBufferSize(DefaultClientBufferSize),
           _nextDeadConnectionCheck(0), _threadId(0), _terminate(false),
-          _expectedTerminate(false) {
+          _expectedTerminate(false), _listenPaused(false) {
 
 #ifdef _WIN32
     init_winsock();
@@ -170,8 +206,8 @@ Server::Server(std::shared_ptr<Logger> logger)
         return;
     }
 
-    epoll_event eventWake = {EPOLLIN, {&_eventFd}};
 #ifndef _WIN32
+    epoll_event eventWake = {EPOLLIN, {&_eventFd}};
     if (epoll_ctl(_epollFd, EPOLL_CTL_ADD, _eventFd, &eventWake) == -1) {
         LS_ERROR(_logger, "Unable to add wake socket to epoll: " << getLastError());
         return;
@@ -201,14 +237,7 @@ Server::~Server() {
 
 void Server::shutdown() {
     // Stop listening to any further incoming connections.
-    if (_listenSock != -1) {
-#ifdef _WIN32
-        ::closesocket(_listenSock);
-#else
-        close(_listenSock);
-#endif
-        _listenSock = InvalidSocket;
-    }
+    closeListenSocket(_listenSock);
     // Disconnect and close any current connections.
     while (!_connections.empty()) {
         // Deleting the connection closes it and removes it from 'this'.
@@ -249,8 +278,15 @@ bool Server::configureSocket(NativeSocketType fd) const {
     }
 #ifdef SO_REUSEPORT
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yesPlease, sizeof(yesPlease)) == -1) {
-        LS_ERROR(_logger, "Unable to set reuse port socket option: " << getLastError());
-        return false;
+        // Newer Linux kernels reject SO_REUSEPORT on AF_UNIX sockets (this
+        // function also configures accepted unix connections). It's only an
+        // optimisation for us, so carry on if the socket type doesn't support it.
+        if (errno == EOPNOTSUPP) {
+            LS_DEBUG(_logger, "SO_REUSEPORT not supported on this socket; continuing without it");
+        } else {
+            LS_ERROR(_logger, "Unable to set reuse port socket option: " << getLastError());
+            return false;
+        }
     }
 #endif
     if (_maxKeepAliveDrops > 0) {
@@ -308,11 +344,14 @@ bool Server::startListening(uint32_t ipInHostOrder, int port) {
         LS_ERROR(_logger, "Invalid port: " << port);
         return false;
     }
+    closeListenSocket(_listenSock);
+    _listenPaused = false;
     _listenSock = socket(AF_INET, SOCK_STREAM, 0);
-    if (_listenSock == -1) {
+    if (_listenSock == InvalidSocket) {
         LS_ERROR(_logger, "Unable to create listen socket: " << getLastError());
         return false;
     }
+    ListenSocketGuard listenSocketGuard(_listenSock);
     if (!configureSocket(_listenSock)) {
         return false;
     }
@@ -335,6 +374,8 @@ bool Server::startListening(uint32_t ipInHostOrder, int port) {
         return false;
     }
 
+    listenSocketGuard.release();
+
     char buf[1024];
     ::gethostname(buf, sizeof(buf));
     LS_INFO(_logger, "Listening on http://" << buf << ":" << port << "/");
@@ -345,11 +386,14 @@ bool Server::startListening(uint32_t ipInHostOrder, int port) {
 bool Server::startListeningUnix(const char* socketPath) {
     struct sockaddr_un sock;
 
+    closeListenSocket(_listenSock);
+    _listenPaused = false;
     _listenSock = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (_listenSock == -1) {
+    if (_listenSock == InvalidSocket) {
         LS_ERROR(_logger, "Unable to create unix listen socket: " << getLastError());
         return false;
     }
+    ListenSocketGuard listenSocketGuard(_listenSock);
     if (!configureSocket(_listenSock)) {
         return false;
     }
@@ -373,6 +417,8 @@ bool Server::startListeningUnix(const char* socketPath) {
         LS_ERROR(_logger, "Unable to add unix listen socket to epoll: " << getLastError());
         return false;
     }
+
+    listenSocketGuard.release();
 
     LS_INFO(_logger, "Listening on unix socket: http://unix:" << socketPath);
 
@@ -452,7 +498,7 @@ void Server::checkAndDispatchEpoll(int epollMillis) {
         } else if (events[i].data.ptr == &_eventFd) {
 // This is never true in windows
 #ifdef _WIN32
-            throw std::exception("Win32 uses a seperate, native wake-up HANDLE as an event");
+            throw std::runtime_error("Win32 uses a seperate, native wake-up HANDLE as an event");
 #else
             if (events[i].events & ~EPOLLIN) {
                 LS_SEVERE(_logger, "Got unexpected event on management pipe ("
@@ -482,6 +528,16 @@ void Server::checkAndDispatchEpoll(int epollMillis) {
         }
         LS_DEBUG(_logger, "Deleting connection: " << formatAddress(connection->getRemoteAddress()));
         delete connection;
+
+        if (_listenPaused) {
+            LS_ERROR(_logger, "A connection has been closed and fds are available again, continue poll for _listenSock");
+            _listenPaused = false;
+            epoll_event event = {EPOLLIN, {this}};
+            if (epoll_ctl(_epollFd, EPOLL_CTL_ADD, _listenSock, &event) == -1) {
+                LS_ERROR(_logger, "Unable to add listen socket to epoll: " << getLastError());
+                return;
+            }
+        }
     }
 }
 
@@ -500,7 +556,7 @@ bool Server::serve(const char* staticPath, int port) {
 }
 
 bool Server::loop() {
-    if (_listenSock == -1) {
+    if (_listenSock == InvalidSocket) {
         LS_ERROR(_logger, "Server not initialised");
         return false;
     }
@@ -528,7 +584,7 @@ Server::PollResult Server::poll(int millis) {
         LS_ERROR(_logger, "poll() called from the wrong thread");
         return PollResult::Error;
     }
-    if (_listenSock == -1) {
+    if (_listenSock == InvalidSocket) {
         LS_ERROR(_logger, "Server not initialised");
         return PollResult::Error;
     }
@@ -581,7 +637,17 @@ void Server::handleAccept() {
     NativeSocketType fd = ::accept(_listenSock,
                                    reinterpret_cast<sockaddr*>(&address),
                                    &addrLen);
-    if (fd == -1) {
+    if (fd == InvalidSocket) {
+        if (errno == EMFILE || errno == ENFILE) {
+            if (_connections.empty()) {
+                LS_ERROR(_logger, "Out of file descriptors and there are also no connections that might eventually close");
+                return;
+            }
+            LS_ERROR(_logger, "Out of file descriptors, stop polling for _listenSock until a Connection closes its fd");
+            _listenPaused = true;
+            epoll_ctl(_epollFd, EPOLL_CTL_DEL, _listenSock, NULL);
+            return;
+        }
         LS_ERROR(_logger, "Unable to accept: " << getLastError());
         return;
     }
@@ -638,7 +704,12 @@ bool Server::unsubscribeFromWriteEvents(Connection* connection) {
 
 void Server::addWebSocketHandler(const char* endpoint, std::shared_ptr<WebSocket::Handler> handler,
                                  bool allowCrossOriginRequests) {
-    _webSocketHandlerMap[endpoint] = {handler, allowCrossOriginRequests};
+    std::string path = endpoint;
+    if (path.empty() || path[0] != '/') {
+        LS_WARNING(_logger, "WebSocket endpoint '" << path << "' lacks a leading '/'; registering it as '/" << path << "'");
+        path.insert(path.begin(), '/');
+    }
+    _webSocketHandlerMap[path] = {handler, allowCrossOriginRequests};
 }
 
 void Server::addPageHandler(std::shared_ptr<PageHandler> handler) {
